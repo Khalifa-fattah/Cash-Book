@@ -82,6 +82,115 @@ const PAYMENT_METHODS = [
 let pendingIsEdit = false;
 let appConfirmAction = null;
 let editingLoanId = null;
+
+let isMultiSelectMode = false;
+let selectedTxIds = new Set();
+
+function toggleMultiSelectMode() {
+    isMultiSelectMode = !isMultiSelectMode;
+    if (!isMultiSelectMode) {
+        selectedTxIds.clear();
+    }
+    renderTransactions();
+    openToast(isMultiSelectMode ? 'تم تفعيل وضع التحديد المتعدد' : 'تم إيقاف وضع التحديد المتعدد');
+}
+
+function exitMultiSelectMode() {
+    isMultiSelectMode = false;
+    selectedTxIds.clear();
+    renderTransactions();
+}
+
+function selectAllVisibleTransactions() {
+    const visible = getVisibleTransactions();
+    const allSelected = visible.every(t => selectedTxIds.has(t.id));
+    if (allSelected) {
+        visible.forEach(t => selectedTxIds.delete(t.id));
+    } else {
+        visible.forEach(t => selectedTxIds.add(t.id));
+    }
+    renderTransactions();
+}
+
+function toggleSelectTransaction(id) {
+    if (selectedTxIds.has(id)) {
+        selectedTxIds.delete(id);
+    } else {
+        selectedTxIds.add(id);
+    }
+    renderTransactions();
+}
+
+function deleteSelectedTransactions() {
+    if (selectedTxIds.size === 0) {
+        openToast('الرجاء تحديد معاملة واحدة على الأقل للحذف');
+        return;
+    }
+
+    askConfirm({
+        title: 'حذف المعاملات المحددة',
+        html: `هل أنت متأكد من رغبتك في حذف <span class="font-bold text-red-400">${selectedTxIds.size}</span> معاملة محددة؟ <br><span class="text-[11px] text-amber-400 mt-1 block">ملاحظة: سيتم حذف معاملات الديون والسداد المرتبطة بها أيضاً لتجنب أي تعارض.</span>`,
+        okText: 'نعم، احذف المعاملات'
+    }, () => {
+        const bookId = appState.activeBookId;
+        const txIdsToDelete = Array.from(selectedTxIds);
+
+        txIdsToDelete.forEach(txId => {
+            const tx = appState.transactions.find(t => t.id === txId);
+            if (!tx) return;
+
+            if (tx.loanId) {
+                const loan = appState.loans.find(l => l.id === tx.loanId);
+                if (loan) {
+                    appState.loans = appState.loans.filter(l => l.id !== loan.id);
+                    appState.transactions = appState.transactions.filter(t => t.loanId !== loan.id && t.repayOf !== txId);
+                }
+            }
+
+            appState.transactions = appState.transactions.filter(t => t.id !== txId);
+        });
+
+        const feeMsg = reconcileBankFees(bookId);
+        saveData();
+        isMultiSelectMode = false;
+        selectedTxIds.clear();
+        render();
+        openToast(feeMsg || 'تم حذف المعاملات المحددة بنجاح');
+    });
+}
+
+function promptClearBookTransactions() {
+    const book = appState.books.find(b => b.id === appState.activeBookId);
+    if (!book) return;
+    document.getElementById('clearBookTargetName').innerText = `"${book.name}"`;
+    document.getElementById('clearBookConfirmModal').classList.remove('hidden');
+}
+
+function closeClearBookModal() {
+    document.getElementById('clearBookConfirmModal').classList.add('hidden');
+}
+
+function confirmClearBookTransactions() {
+    const bookId = appState.activeBookId;
+    closeClearBookModal();
+
+    const loansToRemove = appState.loans.filter(l => l.fromBookId === bookId || l.toBookId === bookId);
+    const loanIdsToRemove = new Set(loansToRemove.map(l => l.id));
+
+    appState.loans = appState.loans.filter(l => !loanIdsToRemove.has(l.id));
+
+    appState.transactions = appState.transactions.filter(t => {
+        if (t.bookId === bookId) return false;
+        if (t.loanId && loanIdsToRemove.has(t.loanId)) return false;
+        return true;
+    });
+
+    saveData();
+    isMultiSelectMode = false;
+    selectedTxIds.clear();
+    render();
+    openToast('تم حذف جميع معاملات الدفتر والبدء من جديد بنجاح');
+}
 let loansManagerHighlight = null;
 
 let editingTxId = null;
@@ -676,6 +785,7 @@ function setActiveBook(bookId) {
 function renderTransactions() {
     const container = document.getElementById('transactionsContainer');
     container.innerHTML = '';
+    updateMultiSelectBar();
 
     const filtered = getVisibleTransactions();
 
@@ -730,16 +840,76 @@ function renderTransactions() {
 
         group.txs.forEach(t => {
             const style = t.isAutoBankFee ? TX_STYLES.fee : (TX_STYLES[t.type] || TX_STYLES.expense);
+            const isSelected = selectedTxIds.has(t.id);
 
             const card = document.createElement('div');
-            card.className = 'bg-[#121926] hover:bg-[#161f31] border border-[#1a2338] rounded-2xl p-3.5 mb-2.5 transition cursor-pointer flex items-center justify-between';
-            card.addEventListener('click', () => openEditTransactionModal(t.id));
+            card.className = `bg-[#121926] hover:bg-[#161f31] border rounded-2xl p-3.5 mb-2.5 transition cursor-pointer flex items-center justify-between ${isMultiSelectMode && isSelected ? 'bg-[#1b263e] border-blue-500 shadow-lg shadow-blue-500/10' : 'border-[#1a2338]'}`;
+
+            card.style.userSelect = 'none';
+            card.style.webkitUserSelect = 'none';
+            card.style.webkitTouchCallout = 'none';
+            card.addEventListener('contextmenu', e => e.preventDefault());
+
+            // الضغط المطوّل: يفعّل التحديد المتعدد ويحدد هذه المعاملة
+            let pressTimer = null, pressX = 0, pressY = 0, longPressed = false;
+            const cancelPress = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
+            card.addEventListener('pointerdown', e => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                longPressed = false;
+                pressX = e.clientX; pressY = e.clientY;
+                cancelPress();
+                pressTimer = setTimeout(() => {
+                    pressTimer = null;
+                    longPressed = true;
+                    if (navigator.vibrate) { try { navigator.vibrate(30); } catch (err) {} }
+                    if (!isMultiSelectMode) {
+                        isMultiSelectMode = true;
+                        selectedTxIds.clear();
+                        selectedTxIds.add(t.id);
+                        renderTransactions();
+                    } else {
+                        toggleSelectTransaction(t.id);
+                    }
+                }, 500);
+            });
+            card.addEventListener('pointermove', e => {
+                if (pressTimer && (Math.abs(e.clientX - pressX) > 10 || Math.abs(e.clientY - pressY) > 10)) cancelPress();
+            });
+            ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => card.addEventListener(ev, cancelPress));
+
+            card.addEventListener('click', e => {
+                if (longPressed) { longPressed = false; e.stopPropagation(); return; }
+                if (isMultiSelectMode) {
+                    toggleSelectTransaction(t.id);
+                } else {
+                    openEditTransactionModal(t.id);
+                }
+            });
+
+            let leftContent = '';
+            if (isMultiSelectMode) {
+                leftContent = `
+                    <div class="flex items-center gap-3">
+                        <div class="w-5 h-5 rounded-lg border ${isSelected ? 'bg-blue-600 border-blue-500 text-white flex items-center justify-center text-xs' : 'border-[#2e3b55] bg-[#131b2e]'}">
+                            ${isSelected ? '<i class="fa-solid fa-check text-[10px]"></i>' : ''}
+                        </div>
+                        <div class="flex flex-col">
+                            <span class="text-xs text-gray-400 mb-0.5">${escapeHtml(formatTime12Hour(t.time))}</span>
+                            <span class="text-[11px] font-medium ${style.badgeClass}">${style.badge}</span>
+                        </div>
+                    </div>
+                `;
+            } else {
+                leftContent = `
+                    <div class="flex flex-col">
+                        <span class="text-xs text-gray-400 mb-0.5">${escapeHtml(formatTime12Hour(t.time))}</span>
+                        <span class="text-[11px] font-medium ${style.badgeClass}">${style.badge}</span>
+                    </div>
+                `;
+            }
 
             card.innerHTML = `
-                <div class="flex flex-col">
-                    <span class="text-xs text-gray-400 mb-0.5">${escapeHtml(formatTime12Hour(t.time))}</span>
-                    <span class="text-[11px] font-medium ${style.badgeClass}">${style.badge}</span>
-                </div>
+                ${leftContent}
                 <div class="flex flex-col items-end min-w-0">
                     <span class="text-sm font-bold ${style.color} dir-ltr">${style.sign}${numberFormat(t.amount)} ج.س</span>
                     <span class="text-[11px] text-gray-400 mt-0.5 max-w-[190px] truncate">${escapeHtml(getTxDisplayName(t))}</span>
@@ -748,6 +918,18 @@ function renderTransactions() {
             container.appendChild(card);
         });
     });
+
+}
+
+function updateMultiSelectBar() {
+    const actionBar = document.getElementById('multiSelectActionBar');
+    if (!actionBar) return;
+    if (isMultiSelectMode) {
+        actionBar.classList.remove('hidden');
+        document.getElementById('selectedCountText').innerText = selectedTxIds.size;
+    } else {
+        actionBar.classList.add('hidden');
+    }
 }
 
 // ================= الملخص وشرائط السلفيات =================
