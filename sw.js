@@ -1,5 +1,5 @@
 // غيّر رقم النسخة هنا عند أي تعديل كبير ليُحذف الكاش القديم
-const CACHE = 'cashbook-v6';
+const CACHE = 'cashbook-v7';
 const APP_SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.json', 'icon.png'];
 const CDN_HOSTS = [
   'cdn.tailwindcss.com',
